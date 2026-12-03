@@ -16,6 +16,8 @@ public struct MLXRunner: Runner {
         InferenceCompletion.openAI(data)
     }
     public let name = "mlx_lm"
+    /// `mlx_lm.server` stays in the foreground and listens itself.
+    public var childOwnsListener: Bool { true }
 
     private let binaryPath: String
     private let model: String?

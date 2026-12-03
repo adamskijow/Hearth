@@ -58,6 +58,9 @@ public struct OllamaRunner: Runner {
         runnerEndpoint(host: host, port: port, path: "/api/version")
     }
 
+    /// `ollama serve` stays in the foreground and listens itself.
+    public var childOwnsListener: Bool { true }
+
     public var modelsEndpoint: URL {
         runnerEndpoint(host: host, port: port, path: "/api/ps")
     }

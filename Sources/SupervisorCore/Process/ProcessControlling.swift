@@ -103,9 +103,17 @@ public protocol ProcessControlling: Sendable {
     /// Resident memory of the spawned process, for the opt-in memory-limit
     /// watchdog. nil when unknown (dead, unsupported, or not implemented).
     func residentBytes(_ id: ProcessHandleID) -> Int64?
+
+    /// Whether the spawned process group holds the TCP listener on `port`.
+    /// false only on positive evidence that a different process holds it; nil
+    /// when that cannot be determined (no visible listener, inspection failed,
+    /// or not implemented). Callers treat nil as no evidence either way, so a
+    /// failed inspection never fails a healthy runner. May block briefly.
+    func ownsListener(_ id: ProcessHandleID, port: Int) -> Bool?
 }
 
 public extension ProcessControlling {
     func terminationWitness(_ id: ProcessHandleID) -> (@Sendable () -> Bool)? { nil }
     func residentBytes(_ id: ProcessHandleID) -> Int64? { nil }
+    func ownsListener(_ id: ProcessHandleID, port: Int) -> Bool? { nil }
 }

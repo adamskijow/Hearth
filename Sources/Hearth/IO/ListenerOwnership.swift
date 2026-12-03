@@ -42,10 +42,51 @@ enum ListenerOwnership {
         guard !addresses.isEmpty, addresses.allSatisfy({ isLocal($0, interfaces: local) }) else { return nil }
         let live = records.filter { RunnerSweep.shouldSweep(recorded: $0, live: RunnerStateStore.liveIdentity(pid: $0.pid)) }
         guard !live.isEmpty, live.count <= 64 else { return nil }
+        guard let result = runLsof(["-nP", "-a", "-p", live.map { String($0.pid) }.joined(separator: ","),
+                                    "-iTCP:\(port)", "-sTCP:LISTEN", "-Fptn"]),
+              result.status == 0 else { return nil }
+        let sockets = result.output
+        let owned = live.filter {
+            RunnerSweep.shouldSweep(recorded: $0, live: RunnerStateStore.liveIdentity(pid: $0.pid))
+        }
+        guard addresses.allSatisfy({ address in
+            owned.contains { owns(sockets, pid: $0.pid, address: address, port: port, localAddresses: local) }
+        }) else { return nil }
+        return owned.last { record in
+            addresses.contains { owns(sockets, pid: record.pid, address: $0, port: port, localAddresses: local) }
+        }
+    }
+
+    /// Whether the process group `pgid` holds a TCP listener on `port`. A
+    /// listener visible in a different group is positive evidence of a foreign
+    /// process (false). Nothing visible, or a failed inspection, is unknown (nil):
+    /// another user's process can be invisible without root, and a runner can be
+    /// between start and bind.
+    static func processGroup(_ pgid: pid_t, ownsListenerOn port: Int) -> Bool? {
+        guard pgid > 1, (1...65_535).contains(port),
+              let result = runLsof(["-nP", "-w", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fpg"])
+        else { return nil }
+        // lsof exits 1 when nothing matches; that is "no visible listener".
+        guard result.status == 0 else { return nil }
+        return listenerGroupOwnership(result.output, pgid: pgid)
+    }
+
+    /// Parse `lsof -Fpg` output: true when any listening process is in `pgid`,
+    /// false when listeners are present but none are, nil when none are listed.
+    static func listenerGroupOwnership(_ output: String, pgid: pid_t) -> Bool? {
+        var groups: [pid_t] = []
+        for line in output.split(separator: "\n") where line.first == "g" {
+            if let group = pid_t(line.dropFirst()) { groups.append(group) }
+        }
+        guard !groups.isEmpty else { return nil }
+        return groups.contains(pgid)
+    }
+
+    /// Run lsof with a two-second bound. nil when it cannot run or times out.
+    private static func runLsof(_ arguments: [String]) -> (status: Int32, output: String)? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        process.arguments = ["-nP", "-a", "-p", live.map { String($0.pid) }.joined(separator: ","),
-                             "-iTCP:\(port)", "-sTCP:LISTEN", "-Fptn"]
+        process.arguments = arguments
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -58,17 +99,8 @@ enum ListenerOwnership {
             process.waitUntilExit()
             return nil
         }
-        guard process.terminationStatus == 0 else { return nil }
-        let sockets = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        let owned = live.filter {
-            RunnerSweep.shouldSweep(recorded: $0, live: RunnerStateStore.liveIdentity(pid: $0.pid))
-        }
-        guard addresses.allSatisfy({ address in
-            owned.contains { owns(sockets, pid: $0.pid, address: address, port: port, localAddresses: local) }
-        }) else { return nil }
-        return owned.last { record in
-            addresses.contains { owns(sockets, pid: record.pid, address: $0, port: port, localAddresses: local) }
-        }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
     static func localInterfaceAddresses() -> Set<String> {

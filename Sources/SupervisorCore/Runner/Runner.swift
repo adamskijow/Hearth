@@ -115,6 +115,9 @@ public enum ExitReason: Sendable, Equatable {
     case outOfMemory
     /// Killed by a signal with no out of memory signature.
     case signal(Int32)
+    /// Exited non zero because another process already holds the listen port.
+    /// Restarting cannot help until that process goes away.
+    case portInUse
     /// Dead, but the cause could not be classified.
     case unknown
 
@@ -128,6 +131,7 @@ public enum ExitReason: Sendable, Equatable {
         case .crash(let code): return "crashed (exit code \(code))"
         case .outOfMemory: return "ran out of memory"
         case .signal(let sig): return Self.signalLabel(sig)
+        case .portInUse: return "could not start: another process is using its port"
         case .unknown: return "unknown exit"
         }
     }
@@ -171,6 +175,12 @@ public enum RunnerHeuristics {
         "ggml_backend_metal_buffer"
     ]
 
+    /// A failed listen on an occupied port, as Go (Ollama), Python (mlx_lm), and
+    /// libc report it. Matched case insensitively, and only on an abnormal exit.
+    public static let portInUseSignatures: [String] = [
+        "address already in use",
+    ]
+
     /// Classify an exit given its status and stderr, using the supplied out of
     /// memory signatures. Shared so every runner classifies the same way unless
     /// it has a reason not to.
@@ -185,6 +195,9 @@ public enum RunnerHeuristics {
             let haystack = stderr.joined(separator: "\n").lowercased()
             if !haystack.isEmpty, oomSignatures.contains(where: { haystack.contains($0.lowercased()) }) {
                 return .outOfMemory
+            }
+            if !exit.wasSignaled, portInUseSignatures.contains(where: { haystack.contains($0) }) {
+                return .portInUse
             }
         }
         if exit.wasSignaled {
@@ -246,6 +259,12 @@ public protocol Runner: Sendable {
     /// Whether model-list membership proves residency, rather than catalog availability.
     var reportsLoadedModels: Bool { get }
 
+    /// Whether the spawned process itself (or its process group) holds the
+    /// listening socket. True for foreground servers; false for launchers that
+    /// may hand the server to a background service. Only when true can Hearth
+    /// tell its own runner's answer from another process on the same port.
+    var childOwnsListener: Bool { get }
+
     /// Validate a bounded, non-streaming completed inference response.
     func validatesInferenceCompletion(_ data: Data) -> Bool
 
@@ -277,6 +296,7 @@ public protocol Runner: Sendable {
 
 public extension Runner {
     var reportsLoadedModels: Bool { false }
+    var childOwnsListener: Bool { false }
     func validatesInferenceCompletion(_ data: Data) -> Bool { false }
     /// Compatibility convenience for deliberate warm-up and callers that want
     /// the runner's normal residency policy.

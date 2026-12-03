@@ -109,6 +109,20 @@ final class FakeProcessController: ProcessControlling, @unchecked Sendable {
     func residentBytes(_ id: ProcessHandleID) -> Int64? {
         lock.withLock { _residentBytes }
     }
+
+    private var _ownsListener: Bool?
+    private var _ownershipChecks = 0
+    /// Script the listener-ownership verdict. nil (the default) is "unknown".
+    func setOwnsListener(_ value: Bool?) {
+        lock.withLock { _ownsListener = value }
+    }
+    var ownershipChecks: Int { lock.withLock { _ownershipChecks } }
+    func ownsListener(_ id: ProcessHandleID, port: Int) -> Bool? {
+        lock.withLock {
+            _ownershipChecks += 1
+            return _ownsListener
+        }
+    }
 }
 
 /// A scriptable HTTP client. Returns the outcome set for a URL, or a default.

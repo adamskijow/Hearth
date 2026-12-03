@@ -59,4 +59,21 @@ struct ExitClassifierTests {
         let exit = ProcessExit(code: 2)
         #expect(runner.classifyExit(exit, stderr: []) == .crash(code: 2))
     }
+
+    @Test func occupiedPortIsClassifiedFromOllamaAndPythonWording() {
+        let exit = ProcessExit(code: 1)
+        #expect(runner.classifyExit(exit, stderr: [
+            "Error: listen tcp 127.0.0.1:11434: bind: address already in use"
+        ]) == .portInUse)
+        let mlx = MLXRunner(binaryPath: "/x")
+        #expect(mlx.classifyExit(exit, stderr: ["OSError: [Errno 48] Address already in use"]) == .portInUse)
+        #expect(DownReason.crashed(.portInUse).category == "port-in-use")
+    }
+
+    @Test func occupiedPortWordingDoesNotOverrideCleanExitSignalOrOOM() {
+        let line = "bind: address already in use"
+        #expect(runner.classifyExit(ProcessExit(code: 0), stderr: [line]) == .cleanExit)
+        #expect(runner.classifyExit(ProcessExit(code: 0, wasSignaled: true, signal: 9), stderr: [line]) == .signal(9))
+        #expect(runner.classifyExit(ProcessExit(code: 1), stderr: [line, "fatal: out of memory"]) == .outOfMemory)
+    }
 }

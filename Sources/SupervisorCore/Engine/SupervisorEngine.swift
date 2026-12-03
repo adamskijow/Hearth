@@ -88,6 +88,10 @@ public actor SupervisorEngine {
     private var sleepGeneration = 0
     /// Whether the last probe answered busy (a full queue), for the status line.
     private var runnerBusy = false
+    /// Set when the current child's port answered but a different process held
+    /// the listener. That answer is not this child's recovery, and when the
+    /// child then exits, the cause is the occupied port, not a generic crash.
+    private var foreignListenerSeen = false
     /// When the current uninterrupted busy streak began. A genuinely busy
     /// server works through its queue; a 503 that never ends is a wedge
     /// wearing a busy suit, and past `busyTimeout` it is treated as one.
@@ -108,6 +112,10 @@ public actor SupervisorEngine {
     /// event log keeps every attempt, but phone and local alerts should announce
     /// the outage once, then stay quiet until recovery or a fresh healthy run.
     private var outageNotificationOpen = false
+    /// The crash-loop escalation is announced once per outage too. A runner
+    /// that cannot start for hours re-enters the failing phase as its failures
+    /// age out of the window; each re-entry is logged, not pushed again.
+    private var failingNotificationOpen = false
     /// The models resident before the most recent teardown, captured at the kill
     /// or down transition so a warm-up after recovery can restore them.
     private var modelsToRestore: [String] = []
@@ -202,6 +210,7 @@ public actor SupervisorEngine {
         guard !retired, machine.phase == .stopped else { return }
         controlGeneration &+= 1
         outageNotificationOpen = false
+        failingNotificationOpen = false
         // A fresh session warms nothing: whatever was resident before an
         // explicit stop is stale intent, not a recovery to hide.
         modelsToRestore = []
@@ -217,6 +226,7 @@ public actor SupervisorEngine {
     public func stop() async {
         controlGeneration &+= 1
         outageNotificationOpen = false
+        failingNotificationOpen = false
         busySince = nil
         drainDeadline = nil
         resetEvidenceSession()
@@ -281,6 +291,7 @@ public actor SupervisorEngine {
         consecutiveDeepProbeFailures = 0
         inferenceDeferredByProxy = false
         runnerBusy = false
+        foreignListenerSeen = false
     }
 
     private func recoveryEvidence() -> RecoveryEvidence {
@@ -495,7 +506,10 @@ public actor SupervisorEngine {
         if !status.isAlive {
             invalidateInferenceVerification()
             recordAPI(.unknown)
-            let reason = runner.classifyExit(status.exit, stderr: status.recentStderr)
+            var reason = runner.classifyExit(status.exit, stderr: status.recentStderr)
+            // A plain non-zero exit after another process was seen holding the
+            // port is that collision, whatever wording the runner used.
+            if foreignListenerSeen, case .crash = reason { reason = .portInUse }
             return HealthReport(isAlive: false,
                                 readiness: .unknown,
                                 exitReason: reason,
@@ -506,6 +520,28 @@ public actor SupervisorEngine {
             return HealthReport(isAlive: true, readiness: .unknown, exitReason: .running)
         }
         var readiness = Readiness.from(outcome)
+        // Before crediting an answer to a child that is not yet healthy, make
+        // sure the child is what answered. Another process already serving on
+        // the port (a stray `ollama serve`, the Ollama app) answers while this
+        // child fails to bind; counting that as recovery reset backoff and the
+        // crash-loop window on every attempt, so the loop never slowed and each
+        // cycle pushed a down and a recovered alert. Once healthy, the child
+        // holds the port, so the check is not repeated every interval.
+        if readiness == .ready || readiness == .busy, machine.phase != .healthy {
+            let foreign = await answerCameFromAnotherProcess(handle)
+            guard generation == controlGeneration else {
+                return HealthReport(isAlive: true, readiness: .unknown, exitReason: .running)
+            }
+            if foreign {
+                foreignListenerSeen = true
+                invalidateInferenceVerification()
+                recordAPI(.notReady)
+                return HealthReport(isAlive: true,
+                                    readiness: .notReady,
+                                    exitReason: .running,
+                                    recentStderr: status.recentStderr)
+            }
+        }
         recordAPI(readiness)
         var models = currentModels
         let fetchedModels = readiness == .ready ? await fetchModels() : nil
@@ -523,6 +559,16 @@ public actor SupervisorEngine {
                             exitReason: .running,
                             models: models,
                             recentStderr: status.recentStderr)
+    }
+
+    /// True only on positive evidence that a process outside the child's group
+    /// holds the runner's listener. Unknown ownership is not evidence, and
+    /// runners whose launcher may hand off the server are never second-guessed.
+    private func answerCameFromAnotherProcess(_ handle: ProcessHandleID) async -> Bool {
+        guard runner.childOwnsListener, let port = runner.readinessEndpoint.port else { return false }
+        let processes = self.processes
+        let owned = await Task.detached { processes.ownsListener(handle, port: port) }.value
+        return owned == false
     }
 
     private func fetchModels() async -> [ResidentModel]? {
@@ -864,9 +910,13 @@ public actor SupervisorEngine {
         case .down:
             shouldNotify = !outageNotificationOpen
             outageNotificationOpen = true
+        case .enteredFailing:
+            shouldNotify = event.isNotable && !failingNotificationOpen
+            failingNotificationOpen = true
         case .recovered, .becameHealthy:
             shouldNotify = event.isNotable
             outageNotificationOpen = false
+            failingNotificationOpen = false
         default:
             shouldNotify = event.isNotable
         }
@@ -1005,6 +1055,13 @@ public actor SupervisorEngine {
     /// the down and failing bodies, the two alerts whose "why" is in the log.
     static func notification(for event: SupervisorEvent, logTail: [String] = []) -> HearthNotification? {
         switch event {
+        case .down(.crashed(.portInUse)):
+            return HearthNotification(
+                level: .warning,
+                title: "Runner port in use",
+                body: appendLogTail("Hearth's runner could not start: another process is already using its port. Quit that process, or have Hearth watch it instead (`hearth mode attached`). `hearth doctor` reports the collision. Hearth keeps retrying, more slowly, and says when its runner is serving.", logTail),
+                event: event
+            )
         case .down(let reason):
             return HearthNotification(
                 level: .warning,

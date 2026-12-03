@@ -32,6 +32,7 @@ public enum DownReason: Sendable, Equatable {
         case .crashed(let reason):
             switch reason {
             case .outOfMemory: return "oom"
+            case .portInUse: return "port-in-use"
             case .signal: return "signal"
             case .crash: return "crash"
             case .cleanExit: return "clean-exit"

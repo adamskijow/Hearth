@@ -43,6 +43,33 @@ struct EndpointAdmissionTests {
         #expect(ListenerOwnership.recordedOwner(addresses: ["127.0.0.1"], port: ownedPort, records: [record, otherRecord]) == record)
     }
 
+    @Test func processGroupOwnershipNeedsAVisibleListenerInThatGroup() throws {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = ["-u", "-c", "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); print(s.getsockname()[1],flush=True); time.sleep(30)"]
+        process.standardOutput = output
+        try process.run()
+        defer { process.terminate(); process.waitUntilExit() }
+        let text = String(decoding: output.fileHandleForReading.availableData, as: UTF8.self)
+        let port = try #require(Int(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+        // Foundation's child stays in this test's process group.
+        let group = getpgid(process.processIdentifier)
+        #expect(group > 1)
+        #expect(ListenerOwnership.processGroup(group, ownsListenerOn: port) == true)
+        #expect(ListenerOwnership.processGroup(group &+ 100_000, ownsListenerOn: port) == false)
+        process.terminate(); process.waitUntilExit()
+        #expect(ListenerOwnership.processGroup(group, ownsListenerOn: port) == nil)
+    }
+
+    @Test func listenerGroupParsingSeparatesOwnedForeignAndUnknown() {
+        let output = "p501\ng501\nf6\np777\ng700\nf3\n"
+        #expect(ListenerOwnership.listenerGroupOwnership(output, pgid: 501) == true)
+        #expect(ListenerOwnership.listenerGroupOwnership(output, pgid: 700) == true)
+        #expect(ListenerOwnership.listenerGroupOwnership(output, pgid: 42) == false)
+        #expect(ListenerOwnership.listenerGroupOwnership("", pgid: 42) == nil)
+    }
+
     @Test func listenerEvidenceMustMatchPIDAddressPortAndFamily() {
         let sockets = "p42\ntIPv4\nn127.0.0.1:11434\np43\ntIPv6\nn*:12434\n"
         #expect(ListenerOwnership.owns(sockets, pid: 42, address: "127.0.0.1", port: 11434))

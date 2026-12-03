@@ -470,6 +470,14 @@ final class FoundationProcessController: ProcessControlling, @unchecked Sendable
         return pid.flatMap(Self.residentBytes(ofPid:))
     }
 
+    /// The child leads its own process group, so a listener anywhere in that
+    /// group is the runner's. Used to tell the runner's answer apart from another
+    /// process already serving on the same port.
+    func ownsListener(_ id: ProcessHandleID, port: Int) -> Bool? {
+        guard let pgid = lock.withLock({ entries[id]?.pgid }) else { return nil }
+        return ListenerOwnership.processGroup(pgid, ownsListenerOn: port)
+    }
+
     private static func residentBytes(ofPid pid: pid_t) -> Int64? {
         var info = proc_taskinfo()
         let size = Int32(MemoryLayout<proc_taskinfo>.size)

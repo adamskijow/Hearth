@@ -981,4 +981,123 @@ struct EngineTests {
         #expect(await h.engine.snapshot().inferenceDeferredByProxy == false)
         #expect(h.http.postCount(to: deepURL) == 1)
     }
+
+    private func downs(_ h: Harness) async -> [DownReason] {
+        await h.notifier.received.compactMap {
+            if case .down(let reason)? = $0.event { return reason }; return nil
+        }
+    }
+
+    /// Another process already serves the port. Each fresh child fails to bind
+    /// while the port still answers. That answer must not count as recovery:
+    /// it reset backoff and the crash-loop window, so a real Hearth looped
+    /// every few seconds and pushed a down and a recovered alert per cycle.
+    @Test func aForeignListenerIsNotCreditedAsTheChildsRecovery() async throws {
+        let h = makeHarness(policy: RestartPolicyConfig(startupGrace: 30, initialBackoff: 1,
+                                                        backoffMultiplier: 2, maxBackoff: 60,
+                                                        crashLoopThreshold: 5, crashLoopWindow: 60))
+        makeServing(h)                      // the foreign process answers
+        h.processes.setOwnsListener(false)  // ...and holds the listener
+        await h.engine.start()
+
+        var waits: [TimeInterval] = []
+        for _ in 0..<3 {
+            _ = await h.engine.stepOnce()   // answered, but not by this child
+            #expect(await h.engine.snapshot().phase != .healthy)
+            let handle = try #require(h.processes.lastHandle)
+            h.processes.simulateExit(handle, exit: ProcessExit(code: 1), stderr: ["Error: something"])
+            let wait = await h.engine.stepOnce()
+            #expect(await h.engine.snapshot().phase == .down)
+            waits.append(wait)
+            h.clock.advance(by: wait + 0.01)
+            _ = await h.engine.stepOnce()   // respawn
+        }
+
+        #expect(waits == [1, 2, 4])         // backoff grows; no false recovery reset it
+        let received = await h.notifier.received
+        #expect(!received.contains { $0.event == .recovered })
+        // One alert for the outage, naming the cause.
+        #expect(await downs(h) == [.crashed(.portInUse)])
+        #expect(received.first { if case .down? = $0.event { return true }; return false }?.title == "Runner port in use")
+
+        // The foreign process goes away; the fresh child binds and serves.
+        h.processes.setOwnsListener(true)
+        _ = await h.engine.stepOnce()
+        #expect(await h.engine.snapshot().phase == .healthy)
+        #expect(await h.notifier.received.filter { $0.event == .recovered }.count == 1)
+
+        // Healthy runners are not re-inspected on every probe.
+        let checks = h.processes.ownershipChecks
+        h.clock.advance(by: 5)
+        _ = await h.engine.stepOnce()
+        #expect(h.processes.ownershipChecks == checks)
+    }
+
+    @Test func unknownListenerOwnershipStillCreditsTheChild() async {
+        let h = makeHarness()
+        makeServing(h)
+        h.processes.setOwnsListener(nil)
+        await h.engine.start()
+        _ = await h.engine.stepOnce()
+        #expect(await h.engine.snapshot().phase == .healthy)
+    }
+
+    @Test func runnersThatMayHandOffTheServerAreNotOwnershipChecked() async {
+        let clock = ManualClock(now: Date(timeIntervalSince1970: 0))
+        let processes = FakeProcessController()
+        let http = FakeHTTPClient()
+        let runner = LMStudioRunner(binaryPath: "/x", host: "127.0.0.1", port: 1234)
+        let engine = SupervisorEngine(clock: clock, processes: processes, http: http, runner: runner,
+                                      power: FakePowerManager(), notifier: FakeNotifier(),
+                                      policy: RestartPolicyConfig(startupGrace: 30))
+        http.set(runner.readinessEndpoint, .ok(Data(#"{"data":[]}"#.utf8)))
+        processes.setOwnsListener(false)
+        await engine.start()
+        _ = await engine.stepOnce()
+        #expect(await engine.snapshot().phase == .healthy)
+        #expect(processes.ownershipChecks == 0)
+    }
+
+    /// A runner that cannot start for a long time can leave and re-enter the
+    /// failing phase as old failures age out of the window. The escalation is
+    /// pushed once per outage; recovery re-arms it.
+    @Test func failingIsAnnouncedOncePerOutage() async {
+        let policy = RestartPolicyConfig(startupGrace: 5, initialBackoff: 1, backoffMultiplier: 2, maxBackoff: 2,
+                                         crashLoopThreshold: 3, crashLoopWindow: 40, failingProbeInterval: 30)
+        let h = makeHarness(policy: policy)
+        await h.engine.start()
+        var failingEntries = 0
+        var wasFailing = false
+        for _ in 0..<12 {
+            killCurrent(h)
+            let wait = await h.engine.stepOnce()
+            let failing = await h.engine.snapshot().phase == .failing
+            if failing && !wasFailing { failingEntries += 1 }
+            wasFailing = failing
+            h.clock.advance(by: wait + 0.01)
+            _ = await h.engine.stepOnce()
+        }
+        #expect(failingEntries >= 2)                 // the scenario really re-enters
+        #expect(await enteredFailingCount(h) == 1)
+
+        makeServing(h)
+        _ = await h.engine.stepOnce()
+        #expect(await h.engine.snapshot().phase == .healthy)
+        h.http.setDefault(.refused)
+        h.http.set(h.runner.readinessEndpoint, .refused)
+        _ = await driveIntoFailingAgain(h)
+        #expect(await enteredFailingCount(h) == 2)
+    }
+
+    private func driveIntoFailingAgain(_ h: Harness) async -> TimeInterval {
+        var wait: TimeInterval = 0
+        for _ in 0..<3 {
+            killCurrent(h)
+            wait = await h.engine.stepOnce()
+            if await h.engine.snapshot().phase == .failing { return wait }
+            h.clock.advance(by: wait + 0.01)
+            _ = await h.engine.stepOnce()
+        }
+        return wait
+    }
 }

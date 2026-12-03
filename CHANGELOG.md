@@ -9,6 +9,13 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Another process already serving on the runner's port no longer looks like
+  Hearth's own runner recovering. Before marking a fresh Ollama or mlx_lm child
+  healthy, Hearth checks that the child's process group holds the listener.
+  Previously each failed start reset backoff and crash-loop detection, so Hearth
+  restarted every few seconds and pushed a down and a recovered alert per cycle.
+  The exit is reported as "port in use" with next steps, backoff grows normally,
+  and the crash-loop alert is pushed once per outage.
 - Phone addresses follow the control listener's binding. A Tailscale interface
   no longer makes a loopback-only listener appear reachable from another device.
 - Browser controls remain hidden for read-only access and after forgetting a
